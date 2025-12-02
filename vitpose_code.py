@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """
-run_vitpose_batch.py
+run_vitpose_batch_with_large.py
 
-- Runs RT-DETR person detection, applies NMS (or top-1 fallback),
-  runs ViTPose on the kept boxes, and draws + saves annotated images + JSON for batch processing.
-- Usage:
-    python vitpose_code.py --batch  # Process all images in left/right folders
-    python vitpose_code.py --image /path/to/image.jpg  # Single image processing
+Same as your original batch script but updated to support ViTPose "large" and "huge"
+checkpoints from Hugging Face (usyd-community collection). Use --model_size large
+or --hf_model usyd-community/vitpose-plus-large to load the large model.
+
+Usage examples:
+  # single image, use large ViTPose
+  python run_vitpose_batch_with_large.py --image /path/to/image.jpg --model_size large
+
+  # batch (left/right folders), explicit HF model id
+  python run_vitpose_batch_with_large.py --batch --model_size large
 """
-
 import os
 import json
 import argparse
@@ -141,7 +145,7 @@ def process_single_image(image_path, output_dir, models, args):
         if len(person_boxes_xyxy) == 0:
             boxes_xywh = np.array([[0, 0, img_w, img_h]], dtype=np.float32)
         else:
-            # Keep top-1 person
+            # Keep top-1 person (for single-person datasets)
             best_idx = int(np.argmax(person_scores))
             kept = person_boxes_xyxy[best_idx:best_idx+1]
             boxes_xywh = kept.copy()
@@ -155,7 +159,12 @@ def process_single_image(image_path, output_dir, models, args):
         pose_inputs = {k: v.to(device) for k, v in pose_inputs.items()}
 
         with torch.no_grad():
-            pose_outputs = pose_model_instance(**pose_inputs)
+            # For multi-expert models like ViTPose-Large, we need to provide dataset_index
+            if args.model_size in ["large", "huge"]:
+                dataset_index_tensor = torch.tensor([args.dataset_index], device=device)
+                pose_outputs = pose_model_instance(**pose_inputs, dataset_index=dataset_index_tensor)
+            else:
+                pose_outputs = pose_model_instance(**pose_inputs)
 
         pose_results = pose_processor.post_process_pose_estimation(pose_outputs, boxes=boxes_for_processor)
         image_pose_result = pose_results[0]
@@ -262,28 +271,31 @@ def parse_args():
     p.add_argument("--image", "-i", default=None, help="Path to single input image")
     p.add_argument("--batch", "-b", action="store_true", help="Process all images in left/right folders")
     p.add_argument("--data_dir", default="/Users/poojakishore/Downloads/wearmai_assessment/code/2025_11_12 - Assignment Data", help="Base data directory containing images/left and images/right folders")
-    p.add_argument("--output_dir", "-o", default="vitpose_results", help="Output directory")
+    p.add_argument("--output_dir", "-o", default="vitpose_large_results_2", help="Output directory")
     p.add_argument("--detector_model", default="PekingU/rtdetr_r50vd_coco_o365", help="RTDETR detector model")
-    p.add_argument("--pose_model", default="usyd-community/vitpose-base-simple", help="ViTPose model (using verified Base model)")
-    p.add_argument("--model_size", choices=["base", "large", "huge"], default="base", help="ViTPose model size")
+    p.add_argument("--pose_model", default=None, help="Explicit HF ViTPose model id (overrides --model_size)")
+    p.add_argument("--model_size", choices=["base", "large", "huge"], default="base", help="ViTPose model size (base/large/huge)")
     p.add_argument("--det_threshold", type=float, default=0.35, help="Detection score threshold")
     p.add_argument("--nms_iou", type=float, default=0.5, help="NMS IoU threshold")
     p.add_argument("--keep_top1", action="store_true", help="Force keep top-1 person box (skip NMS)")
+    p.add_argument("--dataset_index", type=int, default=0, help="Dataset index for multi-expert ViTPose models (0-5)")
     return p.parse_args()
 
+
 def get_vitpose_model_name(model_size):
-    """Get the correct ViTPose model name based on size"""
+    """
+    Map model_size to a real Hugging Face model id.
+    The usyd-community collection provides several ViTPose variants:
+      - usyd-community/vitpose-base-simple
+      - usyd-community/vitpose-plus-large
+      - usyd-community/vitpose-plus-huge
+    See: https://huggingface.co/usyd-community (ViTPose collection). :contentReference[oaicite:1]{index=1}
+    """
     model_mapping = {
         "base": "usyd-community/vitpose-base-simple",
-        "large": "usyd-community/vitpose-large-simple", 
-        "huge": "usyd-community/vitpose-huge-simple"
+        "large": "usyd-community/vitpose-plus-large",
+        "huge": "usyd-community/vitpose-plus-huge"
     }
-    
-    # For now, fallback to base model since large/huge may not be available
-    if model_size in ["large", "huge"]:
-        print(f"Warning: ViTPose-{model_size} model may not be available. Using base model instead.")
-        return model_mapping["base"]
-    
     return model_mapping.get(model_size, model_mapping["base"])
 
 def main():
@@ -308,10 +320,23 @@ def main():
     person_model = RTDetrForObjectDetection.from_pretrained(args.detector_model).to(device)
 
     if not VITPOSE_AVAILABLE:
-        raise SystemExit("VitPoseForPoseEstimation not available in transformers.")
+        raise SystemExit("VitPoseForPoseEstimation not available in transformers. Upgrade transformers to a release that includes ViTPose.")
 
-    # Use the model selection function instead of args.pose_model directly
-    pose_model_name = get_vitpose_model_name(args.model_size)
+    # Choose pose model: explicit HF id overrides size choice
+    if args.pose_model:
+        pose_model_name = args.pose_model
+        print(f"Using explicit --pose_model {pose_model_name}")
+    else:
+        pose_model_name = get_vitpose_model_name(args.model_size)
+        print(f"Selected model for size '{args.model_size}': {pose_model_name}")
+
+    # Warn about resource constraints for large/huge
+    if args.model_size in ("large", "huge"):
+        print("WARNING: 'large' and 'huge' ViTPose models are substantially bigger than 'base'.")
+        print("They may require more RAM/VRAM than available on CPU or Mac MPS and may be slow to load.")
+        print("If you run out of memory, try: --model_size base OR run on a machine with CUDA/GPU.")
+
+    # Load pose model (this may take longer for large/huge)
     print("Loading pose model:", pose_model_name)
     pose_processor = AutoProcessor.from_pretrained(pose_model_name)
     pose_model_instance = VitPoseForPoseEstimation.from_pretrained(pose_model_name).to(device)
@@ -322,11 +347,10 @@ def main():
         # Batch processing mode
         process_batch_images(args.data_dir, args.output_dir, models, args)
     else:
-        # Single image processing mode
+        # Single image processing mode (same logic as process_single_image but kept inline for clarity)
         if not os.path.exists(args.image):
             raise SystemExit(f"Image not found: {args.image}")
 
-        # ...existing single image processing code...
         image = Image.open(args.image).convert("RGB")
         img_w, img_h = image.size
         print(f"Loaded image {args.image} ({img_w}x{img_h})")
@@ -366,7 +390,12 @@ def main():
         pose_inputs = {k: v.to(device) for k, v in pose_inputs.items()}
 
         with torch.no_grad():
-            pose_outputs = pose_model_instance(**pose_inputs)
+            # For multi-expert models like ViTPose-Large, we need to provide dataset_index
+            if args.model_size in ["large", "huge"]:
+                dataset_index_tensor = torch.tensor([args.dataset_index], device=device)
+                pose_outputs = pose_model_instance(**pose_inputs, dataset_index=dataset_index_tensor)
+            else:
+                pose_outputs = pose_model_instance(**pose_inputs)
 
         pose_results = pose_processor.post_process_pose_estimation(pose_outputs, boxes=boxes_for_processor)
         image_pose_result = pose_results[0]
